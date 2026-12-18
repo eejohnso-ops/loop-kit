@@ -1,0 +1,66 @@
+# Design record: the persistent-mode loop
+
+Condensed and portable; the dated primary evidence (four overnight experiments on
+goals/bench-order, calibration tables, null results) lives in the origin project at
+`llm-serve/bench-results/FINDINGS.md`, phases and gate history in
+`llm-serve/docs/persistent-mode.md`. This file is what generalizes from them.
+
+## Thesis
+
+A small local model plus a *cheap iterate-and-verify* harness can grind real goals
+overnight — if, and only if, the harness makes iteration cheap (prompt cache), honest
+(executable verifier), and bounded (budgets, plateaus). The loop is the harness; it is
+not a model feature and it never touches the engine's lifecycle.
+
+## Why append-only conversations
+
+Prompt-cache economics: restoring 164k tokens measured 1.5 s vs 76 s re-prefill. The
+whole design bends toward keeping one conversation byte-stable so engines restore
+prefixes instead of recomputing them: forks copy the prefix exactly (branch diversity
+comes from per-request `temperature`/`seed`, not from divergent prefixes), feedback is
+appended, never rewritten. Measured steady-state reuse across overnight runs: 95-98%.
+
+## Why an executable verifier
+
+The model's self-assessment is not a signal. The verifier is the spec: exit status =
+pass, `SCORE:` line = progress measure that powers ranking and plateau detection. Two
+consequences that matter:
+
+1. **Feedback reachability beats search quality.** bench-order nights 1-3: ~50 sampled
+   hypotheses across three loop generations all stuck at the same structural error;
+   night 4 added one line to the verifier output (the numbers the hidden rule produced)
+   and the goal passed in 2 rounds, 6 requests, generalizing on the hidden tree. Before
+   tuning the loop, ask whether each mismatch *teaches structure*.
+2. **Grade honest, archive everything.** Night 2's run-best (0.72) was lost because
+   retirement evicted the holder after bad draws and its file got overwritten — the
+   `best/` archive with the archived verifier output exists because of that.
+
+## Plateau semantics
+
+Single mode: the score repeats for `plateau_after` iterations. Branch mode: stagnation
+— `plateau_after` rounds without the per-round best *improving* — because sampled
+search oscillates and an all-equal window never fires (night 2 ground for 22 extra
+rounds under the old rule). A plateau of passes is convergence, not a stop: min_iterations
+measures the converged cache steady state.
+
+## The ladder, and its honesty rule
+
+The reseed/elite/ticket-floor ladder exists because exploitation alone converges to one
+wrong belief (night 1) and un-ticketed fresh arms judge exploration unfairly (night 3).
+Every intervention is logged with its staleness count; transcripts and `best/` survive
+so any run can be re-graded offline. A non-passing run with recorded curves is an
+answered experiment, not a failure — runners should exit 0 with an outcome line
+(systemd's "Failed with result 'exit-code'" for a plateau stop fooled readers on night 1).
+
+## Known ceilings (be honest about what the loop does not buy)
+
+- **Model ceiling**: loop cleverness compensated a lot (0.60 → 0.72 plateau break) but
+  could not teach what the feedback made unreachable; that's a goal-design fix.
+- **Context ceiling**: one conversation, `context_tokens` guard. Big goals need
+  decomposition: subgoals with own verifiers, chained across nights via `best/` and
+  elite seeds.
+- **Single-file artifacts**: one `target_file` per goal today; multi-file goals are a
+  known extension point, not yet built.
+- **Verifier fairness**: a loop optimizes exactly what it grades; the calibration
+  habits (hidden target trees, memorization-cap probes, offline re-grading) are part of
+  the design, not optional polish.
