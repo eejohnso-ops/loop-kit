@@ -1,8 +1,10 @@
 # loop-kit
 
-One file: `persist.py`, a **persistent-mode loop** — a single append-only conversation
-driven against an executable verifier and a budget, for any OpenAI-compatible endpoint.
-Point it at a local engine or an API; it never starts, stops, or reconfigures anything.
+Two stdlib files: `persist.py`, a **persistent-mode loop** — a single append-only
+conversation driven against an executable verifier and a budget, for any
+OpenAI-compatible endpoint; and `sandbox.py`, a verifier-side helper that runs goal
+artifacts sealed (import policy + restricted builtins + resource limits). Point the
+loop at a local engine or an API; it never starts, stops, or reconfigures anything.
 
 Born in the `llm-serve` project (2026-12-16..18) and hardened by four overnight
 experiments against a live shared engine; every mechanism below has dated evidence in
@@ -29,6 +31,26 @@ output back as the next user turn. Stop on pass, budget, context ceiling, or pla
 - **Reply**: exactly one fenced block, the whole file. The loop is strict by design:
   no fence → the iteration is skipped with a feedback nudge, and the score is skipped,
   not faked.
+
+## Artifact sandbox (`sandbox.py`)
+
+When the verifier's honesty depends on what the *artifact* can touch — held-out data
+on disk, shared fixtures, the label file itself — enforcement by absence is luck.
+`sandbox.py` enforces a policy in two layers over the same allow-list:
+
+- `check_imports(src)` — AST scan; names illegal imports *before* any code runs,
+  so the violation becomes a legible diff line.
+- `run_artifact(path, func, args=...)` — runs the artifact in a sealed child
+  interpreter: guarded `__import__` (removing it outright would break every import),
+  no `open`/`eval`/`exec`/`compile`, RLIMIT_CPU + RLIMIT_AS, wall timeout, empty cwd,
+  `-I` isolation. Either layer alone seals imports; both together also catch
+  dynamic `__import__("os")` that the AST layer cannot see.
+
+Default allow-list = the computational stdlib (math, statistics, random, itertools…).
+Honest limit: this deters shortcut-seeking, it does not contain a determined
+adversary — pure-Python sandboxes have `__subclasses__`-style escapes. Calibrate
+the sandbox like the score: a memorizer fixture must fail, and the reference
+solution must run through the full sandbox path and still hit its anchor.
 
 ## goal.json keys
 
@@ -85,8 +107,8 @@ would otherwise grade our own bookkeeping.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests      # 88 tests, no engine, no GPU
+python3 -m unittest discover -s tests      # 72 tests (persist 55, sandbox 17), no engine, no GPU
 ```
 
-The suite is the gate: any change to `persist.py` runs green before anything consumes it.
+The suite is the gate: any change runs green before anything consumes it.
 Copy-per-project is how loop kits die — consume this repo (path or git tag) instead.

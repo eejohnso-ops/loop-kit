@@ -34,6 +34,15 @@ consequences that matter:
 2. **Grade honest, archive everything.** Night 2's run-best (0.72) was lost because
    retirement evicted the holder after bad draws and its file got overwritten — the
    `best/` archive with the archived verifier output exists because of that.
+3. **Policy beats environment.** A goal whose honesty depends on what the artifact
+   may touch (held-out rows on disk, label files) needs the verifier to *enforce*
+   that boundary: `sandbox.py` seals artifact execution (AST import allow-list +
+   guarded `__import__` + restricted builtins + RLIMITs), because the artifact will
+   otherwise find the deterministic split and read the labels straight off disk —
+   the memorizer anchor fails. Calibrate the sandbox like the score: memorizer
+   fixture must score 0, reference solution must pass through the full sandbox path
+   and still hit its anchor; a sandbox that false-zeros honest artifacts burns loop
+   rounds on policy trivia.
 
 ## Plateau semantics
 
