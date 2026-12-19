@@ -26,6 +26,30 @@ def run(src, func="solve", **kw):
         return sandbox.run_artifact(p, func, **kw)
 
 
+class TestDocumentedBoundary(unittest.TestCase):
+    """The import policy is not containment. Attribute access on allow-listed
+    modules escapes it (random._os -> os; typing.sys.modules["builtins"] ->
+    open). This test PINS that documented limitation (README "Honest limit")
+    so code and docs cannot drift apart silently: if a future seal closes
+    these paths, this test must be updated together with the README."""
+
+    SRC = (
+        "import random, typing\n"
+        "def solve():\n"
+        "    ok_os = random._os.environ.get('HOME') is not None\n"
+        "    ok_open = 'open' in dir(typing.sys.modules['builtins'])\n"
+        "    return bool(ok_os and ok_open)\n"
+    )
+
+    def test_ast_layer_passes_the_escape(self):
+        self.assertEqual(sandbox.check_imports(self.SRC), [])
+
+    def test_runtime_layer_runs_the_escape(self):
+        r = run(self.SRC)
+        self.assertIsNone(r.error)
+        self.assertIs(r.result, True)
+
+
 class TestCheckImports(unittest.TestCase):
     def test_allows_computational_stdlib(self):
         src = "import math, statistics\nfrom itertools import chain\n"

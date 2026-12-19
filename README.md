@@ -7,8 +7,11 @@ artifacts sealed (import policy + restricted builtins + resource limits). Point 
 loop at a local engine or an API; it never starts, stops, or reconfigures anything.
 
 Born in the `llm-serve` project (2026-12-16..18) and hardened by four overnight
-experiments against a live shared engine; every mechanism below has dated evidence in
-that project's `bench-results/FINDINGS.md`. Design record: [docs/design.md](docs/design.md).
+experiments against a live shared engine. The published, dated record of what each
+mechanism bought — including the null results — lives in the companion case-study
+repo (`Science`: `results/FINDINGS.md`); the earlier `llm-serve` records
+(`bench-results/FINDINGS.md`, `docs/persistent-mode.md`) are private and not
+published. Design record: [docs/design.md](docs/design.md).
 
 ## 30-second tour
 
@@ -43,14 +46,27 @@ on disk, shared fixtures, the label file itself — enforcement by absence is lu
 - `run_artifact(path, func, args=...)` — runs the artifact in a sealed child
   interpreter: guarded `__import__` (removing it outright would break every import),
   no `open`/`eval`/`exec`/`compile`, RLIMIT_CPU + RLIMIT_AS, wall timeout, empty cwd,
-  `-I` isolation. Either layer alone seals imports; both together also catch
-  dynamic `__import__("os")` that the AST layer cannot see.
+  `-I` isolation. The AST layer names illegal imports before code runs; the guarded
+  `__import__` also catches dynamic `__import__("os")` the AST layer cannot see.
+  Neither layer is containment — see the honest limit below.
 
 Default allow-list = the computational stdlib (math, statistics, random, itertools…).
-Honest limit: this deters shortcut-seeking, it does not contain a determined
-adversary — pure-Python sandboxes have `__subclasses__`-style escapes. Calibrate
-the sandbox like the score: a memorizer fixture must fail, and the reference
-solution must run through the full sandbox path and still hit its anchor.
+Honest limit: this is an import *policy*, not an OS-level jail, and it is not a
+security boundary. Pure-Python attribute access on allow-listed modules leaks the
+world: `random._os` hands back `os`, and `typing.sys.modules["builtins"]` restores
+`open` — an artifact that used those could read the verifier's files, including
+hidden labels, and the seal would report ok. (`tests/test_sandbox.py`
+`TestDocumentedBoundary` pins exactly this so docs and code cannot drift.) What the
+policy does buy is the overwhelmingly common real case: a shortcut-seeking model
+reaching for `open`/`importlib`/`numpy` gets named and diffed, not silently
+rewarded; and runaway memory/CPU/wall-time is bounded. Deterrence + legible
+feedback, not containment. If a goal needs real containment, run the verifier's
+child yourself under a separate uid, `unshare -n`, or bwrap with read-only binds.
+Calibrate the sandbox like the score: a memorizer fixture must fail, and the
+reference solution must run through the full sandbox path and still hit its anchor —
+and make sure the fixture would PASS unsealed, or a 0.00 proves nothing
+(a memorizer that crashes for unrelated reasons anchors 0.00 with or without the
+seal; caught in external review 2026-12-19).
 
 ## goal.json keys
 

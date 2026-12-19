@@ -24,8 +24,9 @@ docs/design.md) and --yield-poll-s makes it courteous about interactive traffic 
 engine reports /metrics live.state.
 
 Extracted from the llm-serve project 2026-12-18, after four overnight experiments
-(goals/bench-order) had beaten every mechanism in here against a live engine; the
-dated evidence and methodology live in that project's bench-results/FINDINGS.md.
+(goals/bench-order) had beaten every mechanism in here against a live engine. The
+published dated evidence and methodology live in the companion case-study repo
+(Science, results/FINDINGS.md); llm-serve's own records are private, unpublished.
 """
 from __future__ import annotations
 
@@ -761,7 +762,8 @@ import pathlib
 import sys
 
 text = pathlib.Path("answer.py").read_text() if pathlib.Path("answer.py").exists() else ""
-ok = "TODO" in text          # replace with real checks; prefer hidden/second inputs
+# FAIL CLOSED until you replace this with real checks; prefer hidden/second inputs.
+ok = False  # TODO: e.g. exec the artifact and assert on hidden inputs
 print("SCORE: %.1f" % (1.0 if ok else 0.0))
 sys.exit(0 if ok else 1)
 """
@@ -824,6 +826,7 @@ def main() -> int:
     gp = a.goal if a.goal.is_absolute() else Path.cwd() / a.goal
     goal = Goal(gp, json.loads(gp.read_text(encoding="utf-8")))
     ws = a.workspace or (goal.dir / "workspace")
+    print("argv: " + " ".join(sys.argv), flush=True)  # reproducible invocation record
     r = run(goal, a.url.rstrip("/"), a.iterations, a.wall_s, a.resume, a.hold_file,
             a.engine_log, a.max_tokens, ws, quiet=a.quiet, branches=a.branches,
             yield_poll_s=a.yield_poll_s or None)

@@ -1,9 +1,11 @@
 # Design record: the persistent-mode loop
 
-Condensed and portable; the dated primary evidence (four overnight experiments on
-goals/bench-order, calibration tables, null results) lives in the origin project at
-`llm-serve/bench-results/FINDINGS.md`, phases and gate history in
-`llm-serve/docs/persistent-mode.md`. This file is what generalizes from them.
+Condensed and portable; the published dated record (calibration tables, null
+results, eight overnight science runs) is the companion case-study repo
+(`Science`: `results/FINDINGS.md`). The earlier origin-project records
+(`llm-serve/bench-results/FINDINGS.md`, `llm-serve/docs/persistent-mode.md`,
+four bench-order experiments 2026-12-16..18) are private and not published.
+This file is what generalizes from all of them.
 
 ## Thesis
 
@@ -58,8 +60,11 @@ The reseed/elite/ticket-floor ladder exists because exploitation alone converges
 wrong belief (night 1) and un-ticketed fresh arms judge exploration unfairly (night 3).
 Every intervention is logged with its staleness count; transcripts and `best/` survive
 so any run can be re-graded offline. A non-passing run with recorded curves is an
-answered experiment, not a failure — runners should exit 0 with an outcome line
-(systemd's "Failed with result 'exit-code'" for a plateau stop fooled readers on night 1).
+answered experiment, not a failure — but note persist.py deliberately exits 1 on
+every non-pass stop (so schedulers notice); the outcome line on stdout is the real
+signal, so parse the outcome line, not the exit code. (An earlier version of this
+file told runners to exit 0 on plateaus; the code never did — corrected after
+external review 2026-12-19.)
 
 ## Known ceilings (be honest about what the loop does not buy)
 
