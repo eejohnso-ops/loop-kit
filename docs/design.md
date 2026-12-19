@@ -1,7 +1,7 @@
 # Design record: the persistent-mode loop
 
 Condensed and portable; the published dated record (calibration tables, null
-results, eight overnight science runs) is the companion case-study repo
+results, eight science sessions (2026-12-18/19)) is the companion case-study repo
 (`Science`: `results/FINDINGS.md`). The earlier origin-project records
 (`llm-serve/bench-results/FINDINGS.md`, `llm-serve/docs/persistent-mode.md`,
 four bench-order experiments 2026-12-16..18) are private and not published.
@@ -38,10 +38,13 @@ consequences that matter:
    `best/` archive with the archived verifier output exists because of that.
 3. **Policy beats environment.** A goal whose honesty depends on what the artifact
    may touch (held-out rows on disk, label files) needs the verifier to *enforce*
-   that boundary: `sandbox.py` seals artifact execution (AST import allow-list +
-   guarded `__import__` + restricted builtins + RLIMITs), because the artifact will
-   otherwise find the deterministic split and read the labels straight off disk —
-   the memorizer anchor fails. Calibrate the sandbox like the score: memorizer
+   that boundary: `sandbox.py` policy-sandboxes artifact execution (AST import
+   allow-list + guarded `__import__` + restricted builtins + RLIMITs), because the
+   common shortcut paths — open/importlib/label files — otherwise let the artifact
+   find the deterministic split and read the labels straight off disk, and the
+   memorizer anchor then fails. It is deterrence with legible feedback, not
+   containment: the attribute-chain leak (random._os) is documented in the README
+   and pinned by a regression test. Calibrate the sandbox like the score: memorizer
    fixture must score 0, reference solution must pass through the full sandbox path
    and still hit its anchor; a sandbox that false-zeros honest artifacts burns loop
    rounds on policy trivia.

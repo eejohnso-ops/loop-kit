@@ -1,4 +1,5 @@
-"""sandbox.py - a verifier-side helper for running goal artifacts sealed.
+"""sandbox.py - a verifier-side helper for running goal artifacts under an
+import policy (deterrence, not containment - see README "Honest limit").
 
 Two policy layers, lifted from the Science project's HTRU2 goal design
 (2026-12-18), where the threat was a memorizer: with a deterministic
@@ -12,7 +13,9 @@ os/pathlib fails the verifier's own memorizer calibration anchor.
       open/eval/exec/compile/input/breakpoint/exit/quit), RLIMIT_CPU and
       RLIMIT_AS, a wall-clock timeout, an empty cwd, and -I isolation.
 
-Both layers enforce the same allow-list, so either alone seals imports;
+Both layers enforce the same allow-list, so either alone blocks imports
+of non-listed names (attribute chains on ALLOW-LISTED modules are out of
+scope - README "Honest limit" + TestDocumentedBoundary);
 together they also make violations legible as feedback (the AST layer
 names the illegal import before any code runs).
 

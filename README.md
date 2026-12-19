@@ -3,7 +3,8 @@
 Two stdlib files: `persist.py`, a **persistent-mode loop** — a single append-only
 conversation driven against an executable verifier and a budget, for any
 OpenAI-compatible endpoint; and `sandbox.py`, a verifier-side helper that runs goal
-artifacts sealed (import policy + restricted builtins + resource limits). Point the
+artifacts under an import-policy seal (allow-list + restricted builtins + resource
+limits; deterrence, not containment). Point the
 loop at a local engine or an API; it never starts, stops, or reconfigures anything.
 
 Born in the `llm-serve` project (2026-12-16..18) and hardened by four overnight
@@ -43,8 +44,8 @@ on disk, shared fixtures, the label file itself — enforcement by absence is lu
 
 - `check_imports(src)` — AST scan; names illegal imports *before* any code runs,
   so the violation becomes a legible diff line.
-- `run_artifact(path, func, args=...)` — runs the artifact in a sealed child
-  interpreter: guarded `__import__` (removing it outright would break every import),
+- `run_artifact(path, func, args=...)` — runs the artifact in a restricted child
+  (restricted) interpreter: guarded `__import__` (removing it outright would break every import),
   no `open`/`eval`/`exec`/`compile`, RLIMIT_CPU + RLIMIT_AS, wall timeout, empty cwd,
   `-I` isolation. The AST layer names illegal imports before code runs; the guarded
   `__import__` also catches dynamic `__import__("os")` the AST layer cannot see.
