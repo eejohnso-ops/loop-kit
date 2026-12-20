@@ -357,7 +357,7 @@ def load_state(goal: Goal) -> tuple[list[tuple[str, Conversation]], list[dict], 
 def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resume: bool,
         hold_file: Path, engine_log: Path | None, max_tokens: int, workspace: Path,
         sleep_s: float = 0.0, quiet: bool = False, branches: int = 1,
-        yield_poll_s: float | None = None) -> dict:
+        yield_poll_s: float | None = None, grade_parallel: int = 1) -> dict:
     """One round = ask and grade every live branch. branches=1 keeps phase-1 semantics
     exactly: one conversation, same row keys, same workspace, v1 transcript. With N>1 the
     worst branch of the round is retired and the best forked to refill (docs phase 2:
@@ -542,6 +542,7 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
                 break
 
         round_rows, dropped, context_stop = [], [], False
+        pending = []   # (bid, conv, ws_b, wrote, t0) for the grade phase
         for bid, conv in list(convs):
             if conv.prompt_tokens() > budget.context_ceiling:
                 if len(convs) > 1:
@@ -564,7 +565,7 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
             budget.iterations += 1
             asks[bid] = asks.get(bid, 0) + 1
             ws_b = branch_ws(bid)
-            wrote, v = None, None
+            wrote = None
             if goal.target_file:
                 block = fenced_block(reply)
                 if block is None:
@@ -574,8 +575,30 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
                     wrote = ws_b / goal.target_file
                     wrote.parent.mkdir(parents=True, exist_ok=True)
                     wrote.write_text(block, encoding="utf-8")
-            if wrote is not None or not goal.target_file:
-                v = run_verifier(goal, ws_b)      # nothing new to grade otherwise
+            pending.append((bid, conv, ws_b, wrote, t0))
+
+        # grade phase: generation is done; grading is a pure subprocess per branch,
+        # so with grade_parallel>1 all branches grade concurrently (the ask phase
+        # stays sequential - one engine conversation cache per conversation).
+        # grade_parallel==1 grades inline in branch order: byte-identical legacy.
+        graded = {}
+        if len(pending) > 1 and grade_parallel > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            todo = [(b, ws) for b, _c, ws, w, _t in pending
+                    if w is not None or not goal.target_file]
+            with ThreadPoolExecutor(max_workers=grade_parallel) as ex:
+                for (b, _ws), v in zip(todo, ex.map(
+                        lambda bw: run_verifier(goal, bw[1]), todo)):
+                    graded[b] = v
+        pend2 = []
+        for bid, conv, ws_b, wrote, t0 in pending:
+            if wrote is None and goal.target_file:
+                v = None
+            else:
+                v = graded.get(bid) if grade_parallel > 1 else run_verifier(goal, ws_b)
+            pend2.append((bid, conv, wrote, t0, v))
+
+        for bid, conv, wrote, t0, v in pend2:
             row = {"i": budget.iterations, "pass": bool(v and v["pass"]),
                    "score": v["score"] if v else None, "code": v["code"] if v else None,
                    "wrote": str(wrote) if wrote else None, "wall_s": round(time.time() - t0, 1),
@@ -823,6 +846,8 @@ def main() -> int:
     ap.add_argument("--branches", type=int, default=1,
                     help="best-of-N: N conversations per round, worst retired and best forked "
                          "each round; wants prompt-cache slots >= N on the engine")
+    ap.add_argument("--grade-parallel", type=int, default=1,
+                    help="grade this many branches concurrently (1 = legacy inline grading)")
     ap.add_argument("--yield-poll-s", type=float, default=20.0,
                     help="between rounds, wait while the engine is busy or requests are queued "
                          "in front (0 disables); no-op without /metrics live.state")
@@ -845,7 +870,7 @@ def main() -> int:
     print("argv: " + " ".join(sys.argv), flush=True)  # reproducible invocation record
     r = run(goal, a.url.rstrip("/"), a.iterations, a.wall_s, a.resume, a.hold_file,
             a.engine_log, a.max_tokens, ws, quiet=a.quiet, branches=a.branches,
-            yield_poll_s=a.yield_poll_s or None)
+            yield_poll_s=a.yield_poll_s or None, grade_parallel=a.grade_parallel)
     return 0 if r["reason"] == "verifier passed" else 1
 
 

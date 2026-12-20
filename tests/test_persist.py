@@ -308,6 +308,36 @@ class BranchTests(LoopHarness):
         self.assertEqual({h["branch"] for h in r["iterations"]}, {"b0", "b1", "b2"})
         self.assertTrue(all(h["round"] == 1 for h in r["iterations"]))
 
+    def test_grade_parallel_same_rows_different_wall(self):
+        # grade_parallel must not change WHICH rows are produced or their order -
+        # only overlap the subprocess grading. A sleeping verifier makes the
+        # overlap visible in the round's total wall time.
+        (self.workspace / "slow.py").write_text(
+            "import time, pathlib, sys\n"
+            "time.sleep(3)\n"
+            "t = pathlib.Path('answer.py').read_text() if pathlib.Path('answer.py').exists() else ''\n"
+            "s = 1.0 if 'WIN' in t else 0.0\n"
+            "print('SCORE: %.1f' % s)\nsys.exit(0 if s == 1.0 else 1)\n")
+        g = self.goal_narrow(verifier={"cmd": ["python3", str(self.workspace / "slow.py")]})
+        replies = ["```python\nWIN\n```", "```python\nlose\n```", "```python\nlose\n```"]
+        srv = FakeServe(replies)
+        self.addCleanup(srv.close)
+        import time as _t
+        t0 = _t.perf_counter()
+        r1 = persist.run(g, srv.url, 3, 300, False, self.hold, None, 200,
+                         self.workspace, quiet=True, branches=3)
+        w1 = _t.perf_counter() - t0
+        srv2 = FakeServe(replies)
+        self.addCleanup(srv2.close)
+        t0 = _t.perf_counter()
+        r2 = persist.run(g, srv2.url, 3, 300, False, self.hold, None, 200,
+                         self.workspace, quiet=True, branches=3, grade_parallel=3)
+        w2 = _t.perf_counter() - t0
+        key = lambda rows: [(h["branch"], h["round"], h["score"], h["pass"])
+                            for h in rows]
+        self.assertEqual(key(r1["iterations"]), key(r2["iterations"]))
+        self.assertLess(w2, w1 * 0.85)   # 3x 3 s of grading -> ~one 3 s wave
+
     def test_best_of_n_retires_the_worst_and_forks_the_best(self):
         # round 1: b0 wins (WIN), b1 mid, b2 loses. best strictly beats worst, so b2 is
         # retired and b0 forked to keep width 3. min_iterations keeps the loop alive past
