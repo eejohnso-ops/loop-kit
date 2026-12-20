@@ -150,9 +150,24 @@ def run_artifact(path, func, args=(), kwargs=None, allow=DEFAULT_ALLOW,
     try:
         out = json.loads(proc.stdout)
     except json.JSONDecodeError:
+        rc = proc.returncode
+        if rc is not None and rc < 0:
+            sig = -rc
+            if sig == 24 or sig == 25:
+                why = "CPU time limit reached (SIGXCPU/SIGXFSZ at ~%d s)" % cpu_s
+            elif sig == 9 and "MemoryError" in proc.stderr:
+                why = ("MemoryError: address-space cap %d MiB (RLIMIT_AS) - "
+                       "the program is memory-hungry, not slow" % mem_mb)
+            elif sig == 9:
+                why = ("SIGKILL: usually the %d MiB address-space cap "
+                       "(RLIMIT_AS) or the kernel OOM killer" % mem_mb)
+            else:
+                why = "killed by signal %d" % sig
+        else:
+            why = "exit %s" % rc
         out = {"ok": False,
-               "error": "no result from child (rc=%s, stderr=%r)"
-                        % (proc.returncode, proc.stderr[-400:])}
+               "error": "no result from child: %s (stderr=%r)"
+                        % (why, proc.stderr[-400:])}
     return RunResult(proc.returncode, out.get("result"),
                      None if out.get("ok") else out.get("error", "child failed"),
                      False, proc.stderr)

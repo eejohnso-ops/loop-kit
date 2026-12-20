@@ -452,6 +452,14 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
 
     def fork(src_bid: str) -> str:
         src = next(c for b, c in convs if b == src_bid)
+        if src.prompt_tokens() > budget.context_ceiling:
+            # a clone of an over-ceiling conversation is born dead: the next
+            # round's ceiling check insta-drops it (night-10 arm W: b9->b10
+            # fork chain emptied the live list this way). Refuse the fork and
+            # reseed instead - the lineage's record survives in branch_best.
+            say(f"branch: fork from {src_bid} refused (parent over context "
+                f"ceiling) - reseeded fresh instead")
+            return seed_branch(elitist=True)
         nid = f"b{next_id[0]}"
         next_id[0] += 1
         convs.append((nid, src.clone()))
@@ -634,6 +642,14 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
                 rounds.append(max(scored))
             for bid in dropped:
                 convs[:] = [(b, c) for b, c in convs if b != bid]
+            if branching and not convs:
+                # every live branch was past the context ceiling: without a
+                # guard the ask loop just spins on an empty list until the
+                # wall clock ends the run (night-10 arm W zombie, 0% CPU for
+                # an hour). Stop cleanly and say so.
+                say("stop: every branch past context_ceiling - no live "
+                    "branch can continue")
+                context_stop = True
             while len(convs) < width and round_rows:
                 best = max(convs, key=lambda bc: rank_key(bc[0], by_id.get(bc[0])))
                 fork(best[0])

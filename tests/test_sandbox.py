@@ -132,6 +132,33 @@ class TestRunArtifact(unittest.TestCase):
         self.assertTrue(r.timed_out)
         self.assertFalse(r.ok)
 
+    def test_cpu_kill_names_the_cpu_limit_not_memory(self):
+        # night-10 lesson: "killed, most likely CPU or memory" sent a
+        # slow-program branch down a wrong-rule feedback path. The kill
+        # reason must name itself.
+        r = run("def solve():\n    while True:\n        pass\n",
+                cpu_s=1, wall_s=30)
+        self.assertFalse(r.ok)
+        self.assertIn("CPU time limit", r.error)
+        self.assertNotIn("address-space", r.error)
+
+    def test_memory_kill_names_the_address_space_cap(self):
+        # python-level over-allocation is caught in-process by the bootstrap
+        # ("MemoryError: ..."); the granularity fix is for the SILENT death:
+        # empty stdout. struct.unpack's C buffer blowup under RLIMIT_AS is a
+        # real silent killer (no Python-level catch). Whatever the kernel's
+        # exact signal, the message must name the cap as the prime suspect
+        # and never pretend it was a CPU problem.
+        src = ("import struct\n"
+               "def solve():\n"
+               "    return struct.unpack('B' * 400_000_000, b'\\0' * 10)\n")
+        r = run(src, mem_mb=256)
+        self.assertFalse(r.ok)
+        self.assertTrue("killed by signal" in r.error
+                        or "address-space cap" in r.error
+                        or "MemoryError" in r.error)
+        self.assertNotIn("CPU time limit", r.error)
+
     def test_runaway_memory_hits_rlimit(self):
         r = run("def solve():\n    return [0] * 40_000_000\n", mem_mb=256)
         self.assertFalse(r.ok)
