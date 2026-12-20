@@ -252,6 +252,14 @@ def run_verifier(goal: Goal, workspace: Path, timeout: float | None = None) -> d
             "output": (out + ("\n" + err if err else "")).strip()[-4000:]}
 
 
+def _timed_verifier(goal: Goal, workspace: Path) -> tuple[dict, float]:
+    """run_verifier + its own wall seconds. Rows carry ask_s/grade_s separately:
+    a single wall_s is ambiguous under --grade-parallel (the wave's end was
+    subtracted from each ask's start, inflating early branches)."""
+    t = time.perf_counter()
+    return run_verifier(goal, workspace), time.perf_counter() - t
+
+
 # ---------------------------------------------------------------- engine telemetry
 
 
@@ -575,7 +583,8 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
                     wrote = ws_b / goal.target_file
                     wrote.parent.mkdir(parents=True, exist_ok=True)
                     wrote.write_text(block, encoding="utf-8")
-            pending.append((bid, conv, ws_b, wrote, t0))
+            ask_s = round(time.time() - t0, 1)
+            pending.append((bid, conv, ws_b, wrote, t0, budget.iterations, ask_s))
 
         # grade phase: generation is done; grading is a pure subprocess per branch,
         # so with grade_parallel>1 all branches grade concurrently (the ask phase
@@ -584,24 +593,32 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
         graded = {}
         if len(pending) > 1 and grade_parallel > 1:
             from concurrent.futures import ThreadPoolExecutor
-            todo = [(b, ws) for b, _c, ws, w, _t in pending
+            todo = [(b, ws) for b, _c, ws, w, _t, _ai, _ask in pending
                     if w is not None or not goal.target_file]
             with ThreadPoolExecutor(max_workers=grade_parallel) as ex:
-                for (b, _ws), v in zip(todo, ex.map(
-                        lambda bw: run_verifier(goal, bw[1]), todo)):
-                    graded[b] = v
+                # timed per branch: grade_s is this branch's own subprocess
+                # wall time (queue wait included), not the end of the wave.
+                for (b, _ws), (v, gt) in zip(
+                        todo, ex.map(
+                            lambda bw: _timed_verifier(goal, bw[1]), todo)):
+                    graded[b] = (v, gt)
         pend2 = []
-        for bid, conv, ws_b, wrote, t0 in pending:
+        for bid, conv, ws_b, wrote, t0, ask_i, ask_s in pending:
             if wrote is None and goal.target_file:
-                v = None
+                v, grade_s = None, 0.0
             else:
-                v = graded.get(bid) if grade_parallel > 1 else run_verifier(goal, ws_b)
-            pend2.append((bid, conv, wrote, t0, v))
+                if grade_parallel > 1:
+                    v, grade_s = graded[bid]
+                else:
+                    v, grade_s = _timed_verifier(goal, ws_b)
+            pend2.append((bid, conv, wrote, t0, v, ask_i, ask_s, grade_s))
 
-        for bid, conv, wrote, t0, v in pend2:
-            row = {"i": budget.iterations, "pass": bool(v and v["pass"]),
+        for bid, conv, wrote, t0, v, ask_i, ask_s, grade_s in pend2:
+            row = {"i": ask_i, "pass": bool(v and v["pass"]),
                    "score": v["score"] if v else None, "code": v["code"] if v else None,
-                   "wrote": str(wrote) if wrote else None, "wall_s": round(time.time() - t0, 1),
+                   "wrote": str(wrote) if wrote else None,
+                   "wall_s": round(ask_s + grade_s, 1), "ask_s": ask_s,
+                   "grade_s": round(grade_s, 1),
                    "reuse": (round(conv.last["cache_n"] / conv.last["prompt_total"], 4)
                              if conv.last.get("prompt_total") else None),
                    "prompt_n": conv.last.get("prompt_n"), "cache_n": conv.last.get("cache_n"),

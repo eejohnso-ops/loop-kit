@@ -338,6 +338,30 @@ class BranchTests(LoopHarness):
         self.assertEqual(key(r1["iterations"]), key(r2["iterations"]))
         self.assertLess(w2, w1 * 0.85)   # 3x 3 s of grading -> ~one 3 s wave
 
+    def test_grade_parallel_per_ask_stamps_and_split_timings(self):
+        # correction 23 (c): every row carries ITS OWN ask index (not the
+        # end-of-round count), and ask_s/grade_s separately (wall_s kept as
+        # their sum for continuity; pre-fix runs keep the old stamps).
+        (self.workspace / "slow2.py").write_text(
+            "import time, pathlib, sys\n"
+            "time.sleep(1)\n"
+            "t = pathlib.Path('answer.py').read_text() if pathlib.Path('answer.py').exists() else ''\n"
+            "s = 1.0 if 'WIN' in t else 0.0\n"
+            "print('SCORE: %.1f' % s)\nsys.exit(0 if s == 1.0 else 1)\n")
+        g = self.goal_narrow(verifier={"cmd": ["python3", str(self.workspace / "slow2.py")]})
+        replies = ["```python\nWIN\n```", "```python\nlose\n```", "```python\nlose\n```"] * 2
+        for gp in (1, 3):
+            srv = FakeServe(replies)
+            self.addCleanup(srv.close)
+            r = persist.run(g, srv.url, 3, 300, False, self.hold, None, 200,
+                            self.workspace, quiet=True, branches=3, grade_parallel=gp)
+            rows = r["iterations"]
+            self.assertEqual([h["i"] for h in rows], [1, 2, 3])
+            for h in rows:
+                self.assertGreaterEqual(h["ask_s"], 0.0)
+                self.assertGreaterEqual(h["grade_s"], 1.0)   # the 1 s sleep, seen per row
+                self.assertAlmostEqual(h["wall_s"], h["ask_s"] + h["grade_s"], delta=0.3)
+
     def test_best_of_n_retires_the_worst_and_forks_the_best(self):
         # round 1: b0 wins (WIN), b1 mid, b2 loses. best strictly beats worst, so b2 is
         # retired and b0 forked to keep width 3. min_iterations keeps the loop alive past
