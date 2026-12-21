@@ -40,9 +40,10 @@ class FakeServe:
     one that makes the verifier pass. live: dict or callable served under /metrics["live"],
     exactly like the serve layer's state section."""
 
-    def __init__(self, replies, log_path=None, live=None):
+    def __init__(self, replies, log_path=None, live=None, delay_s: float = 0.0):
         self.replies = list(replies)
         self.calls = 0
+        self.delay_s = delay_s
         self.seen = []
         self.log_path = log_path
         self.live = live
@@ -71,6 +72,9 @@ class FakeServe:
                     self._send({})
 
             def do_POST(self):
+                if outer.delay_s:
+                    import time as _t
+                    _t.sleep(outer.delay_s)
                 n = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(n) or b"{}")
                 outer.seen.append(body)
@@ -361,6 +365,43 @@ class BranchTests(LoopHarness):
                 self.assertGreaterEqual(h["ask_s"], 0.0)
                 self.assertGreaterEqual(h["grade_s"], 1.0)   # the 1 s sleep, seen per row
                 self.assertAlmostEqual(h["wall_s"], h["ask_s"] + h["grade_s"], delta=0.3)
+
+    def test_pipeline_same_rows_and_overlap(self):
+        # throughput probe correctness gate (pre-registered 2026-12-20): with
+        # --pipeline, rows are SCORE-IDENTICAL to the non-pipelined run (same
+        # i stamps, same branch decisions) and each branch is graded EXACTLY
+        # ONCE; with slow asks and serial (gp1) slow grading, the pipeline
+        # hides the whole grading tail inside the ask phase (measurable win).
+        counter = self.workspace / "grades.txt"
+        (self.workspace / "slow3.py").write_text(
+            "import time, pathlib, sys\n"
+            "with open(%r, 'a') as f: f.write('g\\n')\n"
+            "time.sleep(1.0)\n"
+            "t = pathlib.Path('answer.py').read_text() if pathlib.Path('answer.py').exists() else ''\n"
+            "s = 1.0 if 'WIN' in t else 0.0\n"
+            "print('SCORE: %%.1f' % s)\nsys.exit(0 if s == 1.0 else 1)\n" % str(counter))
+        g = self.goal_narrow(verifier={"cmd": ["python3", str(self.workspace / "slow3.py")]})
+        replies = ["```python\nWIN\n```", "```python\nlose\n```", "```python\nlose\n```"]
+        key = lambda rows: [(h["i"], h["branch"], h["round"], h["score"], h["pass"])
+                            for h in rows]
+        runs = {}
+        for gp in (1, 3):
+            for pip in (False, True):
+                counter.write_text("")
+                srv = FakeServe(replies * 2, delay_s=1.5)
+                self.addCleanup(srv.close)
+                import time as _t
+                t0 = _t.perf_counter()
+                r = persist.run(g, srv.url, 3, 300, False, self.hold, None, 200,
+                                self.workspace, quiet=True, branches=3,
+                                grade_parallel=gp, pipeline=pip)
+                runs[(gp, pip)] = (r, _t.perf_counter() - t0)
+                self.assertEqual(counter.read_text().count("g"), 3)  # graded exactly once
+        for gp in (1, 3):   # identical rows pipelined vs not, at both gp settings
+            self.assertEqual(key(runs[(gp, False)][0]["iterations"]),
+                             key(runs[(gp, True)][0]["iterations"]))
+        w1, w2 = runs[(1, False)][1], runs[(1, True)][1]
+        self.assertLess(w2, w1 * 0.85)  # 4.5 s of asks hide 3.0 s of serial grading
 
     def test_best_of_n_retires_the_worst_and_forks_the_best(self):
         # round 1: b0 wins (WIN), b1 mid, b2 loses. best strictly beats worst, so b2 is

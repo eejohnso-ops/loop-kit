@@ -365,7 +365,8 @@ def load_state(goal: Goal) -> tuple[list[tuple[str, Conversation]], list[dict], 
 def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resume: bool,
         hold_file: Path, engine_log: Path | None, max_tokens: int, workspace: Path,
         sleep_s: float = 0.0, quiet: bool = False, branches: int = 1,
-        yield_poll_s: float | None = None, grade_parallel: int = 1) -> dict:
+        yield_poll_s: float | None = None, grade_parallel: int = 1,
+        pipeline: bool = False) -> dict:
     """One round = ask and grade every live branch. branches=1 keeps phase-1 semantics
     exactly: one conversation, same row keys, same workspace, v1 transcript. With N>1 the
     worst branch of the round is retired and the best forked to refill (docs phase 2:
@@ -550,7 +551,16 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
                 break
 
         round_rows, dropped, context_stop = [], [], False
-        pending = []   # (bid, conv, ws_b, wrote, t0) for the grade phase
+        pending = []   # (bid, conv, ws_b, wrote, t0, ask_i, ask_s[, fut]) for the grade phase
+        grade_pool = None
+        if pipeline:
+            # throughput probe (2026-12-20 pre-registration): grading for a
+            # branch starts the moment ITS ask returns; the next branch is
+            # asked without waiting for any grading. All of the round's grades
+            # still complete before rows/feedback/branch-control run, so
+            # decisions are identical to non-pipelined - only timing moves.
+            from concurrent.futures import ThreadPoolExecutor
+            grade_pool = ThreadPoolExecutor(max_workers=max(1, grade_parallel))
         for bid, conv in list(convs):
             if conv.prompt_tokens() > budget.context_ceiling:
                 if len(convs) > 1:
@@ -584,34 +594,44 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
                     wrote.parent.mkdir(parents=True, exist_ok=True)
                     wrote.write_text(block, encoding="utf-8")
             ask_s = round(time.time() - t0, 1)
-            pending.append((bid, conv, ws_b, wrote, t0, budget.iterations, ask_s))
+            fut = None
+            if pipeline and (wrote is not None or not goal.target_file):
+                fut = grade_pool.submit(_timed_verifier, goal, ws_b)
+            pending.append((bid, conv, ws_b, wrote, t0, budget.iterations, ask_s, fut))
 
         # grade phase: generation is done; grading is a pure subprocess per branch,
         # so with grade_parallel>1 all branches grade concurrently (the ask phase
         # stays sequential - one engine conversation cache per conversation).
         # grade_parallel==1 grades inline in branch order: byte-identical legacy.
+        # Under --pipeline the submits already happened per ask; nothing to do here
+        # but drain the futures below.
         graded = {}
-        if len(pending) > 1 and grade_parallel > 1:
+        if not pipeline and len(pending) > 1 and grade_parallel > 1:
             from concurrent.futures import ThreadPoolExecutor
-            todo = [(b, ws) for b, _c, ws, w, _t, _ai, _ask in pending
+            todo = [(b, ws) for b, _c, ws, w, _t, _ai, _ask, _f in pending
                     if w is not None or not goal.target_file]
             with ThreadPoolExecutor(max_workers=grade_parallel) as ex:
                 # timed per branch: grade_s is this branch's own subprocess
-                # wall time (queue wait included), not the end of the wave.
+                # RUN time only; queue wait for a grade slot appears nowhere
+                # in the row (it shows up in the monitor's verifier phase).
                 for (b, _ws), (v, gt) in zip(
                         todo, ex.map(
                             lambda bw: _timed_verifier(goal, bw[1]), todo)):
                     graded[b] = (v, gt)
         pend2 = []
-        for bid, conv, ws_b, wrote, t0, ask_i, ask_s in pending:
+        for bid, conv, ws_b, wrote, t0, ask_i, ask_s, fut in pending:
             if wrote is None and goal.target_file:
                 v, grade_s = None, 0.0
+            elif pipeline:
+                v, grade_s = fut.result() if fut is not None else (None, 0.0)
             else:
                 if grade_parallel > 1:
                     v, grade_s = graded[bid]
                 else:
                     v, grade_s = _timed_verifier(goal, ws_b)
             pend2.append((bid, conv, wrote, t0, v, ask_i, ask_s, grade_s))
+        if grade_pool is not None:
+            grade_pool.shutdown(wait=True)
 
         for bid, conv, wrote, t0, v, ask_i, ask_s, grade_s in pend2:
             row = {"i": ask_i, "pass": bool(v and v["pass"]),
@@ -865,6 +885,10 @@ def main() -> int:
                          "each round; wants prompt-cache slots >= N on the engine")
     ap.add_argument("--grade-parallel", type=int, default=1,
                     help="grade this many branches concurrently (1 = legacy inline grading)")
+    ap.add_argument("--pipeline", action="store_true",
+                    help="with --grade-parallel: start each branch's grading the moment its "
+                         "ask returns; the next branch is asked without waiting for any "
+                         "grading (rows/decisions still round-synchronized; probe-gated)")
     ap.add_argument("--yield-poll-s", type=float, default=20.0,
                     help="between rounds, wait while the engine is busy or requests are queued "
                          "in front (0 disables); no-op without /metrics live.state")
@@ -887,7 +911,8 @@ def main() -> int:
     print("argv: " + " ".join(sys.argv), flush=True)  # reproducible invocation record
     r = run(goal, a.url.rstrip("/"), a.iterations, a.wall_s, a.resume, a.hold_file,
             a.engine_log, a.max_tokens, ws, quiet=a.quiet, branches=a.branches,
-            yield_poll_s=a.yield_poll_s or None, grade_parallel=a.grade_parallel)
+            yield_poll_s=a.yield_poll_s or None, grade_parallel=a.grade_parallel,
+            pipeline=a.pipeline)
     return 0 if r["reason"] == "verifier passed" else 1
 
 
