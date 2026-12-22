@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
 import re
 import subprocess
@@ -252,12 +253,79 @@ def run_verifier(goal: Goal, workspace: Path, timeout: float | None = None) -> d
             "output": (out + ("\n" + err if err else "")).strip()[-4000:]}
 
 
-def _timed_verifier(goal: Goal, workspace: Path) -> tuple[dict, float]:
+def _grade_key(goal: Goal, workspace: Path) -> str | None:
+    """Score-cache key: md5 over (verifier config, every workspace file's path+bytes,
+    sorted). Byte-identical verifier-visible workspace => a deterministic verifier
+    returns the same verdict, so re-running it is pure waste (measured on 16w: ~194
+    CPU-cap-killed artifacts alone re-graded all night). Returns None (no memo) when
+    the tree is unhashably large or unreadable - always the safe fallback.
+    __pycache__/.pyc are excluded: they are byproducts, not artifact state."""
+    try:
+        files = sorted(p for p in workspace.rglob("*")
+                       if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc")
+        if len(files) > 5000:
+            return None
+        h = hashlib.md5(json.dumps(goal.verifier, sort_keys=True).encode())
+        for p in files:
+            h.update(str(p.relative_to(workspace)).encode())
+            h.update(p.read_bytes())
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+class ScoreCache:
+    """Opt-in (--score-cache) memo of verifier verdicts, persisted to score_cache.json
+    in the goal dir so --resume keeps it. Honest bookkeeping: every memoized row carries
+    memo:true and grade_s 0.0, and wall totals report memo/fresh counts. Wall-clock
+    timeouts (code 124) are NEVER memoized - that verdict is load-dependent; a
+    deterministic CPU-cap kill (nonzero exit, not a wall timeout) IS memoized, which is
+    the single biggest re-grade waste the throughput measurements found.
+    A verifier that grades differently for identical workspaces (reads the clock,
+    network, or randomness) must not use this flag - documented, and not our verifiers."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.hits = 0
+        self.fresh = 0
+        try:
+            self.map = json.loads(path.read_text())
+        except (OSError, ValueError):
+            self.map = {}
+
+    def lookup(self, key: str) -> dict | None:
+        v = self.map.get(key)
+        if v is not None and v.get("code") != 124:
+            return {**v, "memo": True}
+        return None
+
+    def store(self, key: str, v: dict) -> None:
+        self.map[key] = {k: v[k] for k in ("pass", "code", "score", "output")}
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self.map))
+        tmp.replace(self.path)
+
+
+def _timed_verifier(goal: Goal, workspace: Path, cache: ScoreCache | None = None) -> tuple[dict, float]:
     """run_verifier + its own wall seconds. Rows carry ask_s/grade_s separately:
     a single wall_s is ambiguous under --grade-parallel (the wave's end was
     subtracted from each ask's start, inflating early branches)."""
+    if cache is None:
+        t = time.perf_counter()
+        return run_verifier(goal, workspace), time.perf_counter() - t
+    key = _grade_key(goal, workspace)
+    if key is not None:
+        hit = cache.lookup(key)
+        if hit is not None:
+            cache.hits += 1
+            return hit, 0.0
     t = time.perf_counter()
-    return run_verifier(goal, workspace), time.perf_counter() - t
+    v = run_verifier(goal, workspace)
+    dt = time.perf_counter() - t
+    cache.fresh += 1
+    if key is not None:
+        cache.store(key, v)
+    return v, dt
 
 
 # ---------------------------------------------------------------- engine telemetry
@@ -366,7 +434,7 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
         hold_file: Path, engine_log: Path | None, max_tokens: int, workspace: Path,
         sleep_s: float = 0.0, quiet: bool = False, branches: int = 1,
         yield_poll_s: float | None = None, grade_parallel: int = 1,
-        pipeline: bool = False) -> dict:
+        pipeline: bool = False, score_cache: bool = False) -> dict:
     """One round = ask and grade every live branch. branches=1 keeps phase-1 semantics
     exactly: one conversation, same row keys, same workspace, v1 transcript. With N>1 the
     worst branch of the round is retired and the best forked to refill (docs phase 2:
@@ -401,6 +469,9 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
         history, rounds, prior, prior_rounds = [], [], 0, 0
 
     budget = Budget(goal, iterations, wall_s)
+    cache = ScoreCache(transcript_path(goal).parent / "score_cache.json") if score_cache else None
+    if cache is not None:
+        say(f"score cache: {len(cache.map)} verdicts loaded ({cache.path.name})")
     pass_iter = None
     existing_nums = [int(b[1:]) for b, _ in convs if b[1:].isdigit()]
     next_id = [max(existing_nums, default=-1) + 1]
@@ -596,7 +667,7 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
             ask_s = round(time.time() - t0, 1)
             fut = None
             if pipeline and (wrote is not None or not goal.target_file):
-                fut = grade_pool.submit(_timed_verifier, goal, ws_b)
+                fut = grade_pool.submit(_timed_verifier, goal, ws_b, cache)
             pending.append((bid, conv, ws_b, wrote, t0, budget.iterations, ask_s, fut))
 
         # grade phase: generation is done; grading is a pure subprocess per branch,
@@ -616,7 +687,7 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
                 # in the row (it shows up in the monitor's verifier phase).
                 for (b, _ws), (v, gt) in zip(
                         todo, ex.map(
-                            lambda bw: _timed_verifier(goal, bw[1]), todo)):
+                            lambda bw: _timed_verifier(goal, bw[1], cache), todo)):
                     graded[b] = (v, gt)
         pend2 = []
         for bid, conv, ws_b, wrote, t0, ask_i, ask_s, fut in pending:
@@ -628,7 +699,7 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
                 if grade_parallel > 1:
                     v, grade_s = graded[bid]
                 else:
-                    v, grade_s = _timed_verifier(goal, ws_b)
+                    v, grade_s = _timed_verifier(goal, ws_b, cache)
             pend2.append((bid, conv, wrote, t0, v, ask_i, ask_s, grade_s))
         if grade_pool is not None:
             grade_pool.shutdown(wait=True)
@@ -643,6 +714,8 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
                              if conv.last.get("prompt_total") else None),
                    "prompt_n": conv.last.get("prompt_n"), "cache_n": conv.last.get("cache_n"),
                    "prompt_total": conv.last.get("prompt_total")}
+            if cache is not None:
+                row["memo"] = bool(v and v.get("memo"))
             if branching:
                 row["branch"] = bid
                 row["round"] = len(rounds) + 1
@@ -800,6 +873,8 @@ def run(goal: Goal, url: str, iterations: int | None, wall_s: float | None, resu
     dr = box1.get("reused", 0) - box0.get("reused", 0)
     say(f"box totals over the run: prompt {dp} reused {dr} reuse {box['reuse']}"
         + ("" if box["reuse"] is not None else " (no /metrics endpoint: reuse unverifiable)"))
+    if cache is not None:
+        say(f"score cache: {cache.fresh} fresh / {cache.hits} memo (verdicts file {cache.path.name})")
     return {"reason": reason, "passed_at": pass_iter, "iterations": history,
             "output_tokens": sum(c.output_tokens for _, c in convs), "box": box}
 
@@ -895,6 +970,10 @@ def main() -> int:
     ap.add_argument("--engine-log", type=Path,
                     help="optional engine log to count conversation-cache events per round")
     ap.add_argument("--workspace", type=Path, help="default goals/<name>/workspace")
+    ap.add_argument("--score-cache", action="store_true",
+                    help="memoize verifier verdicts for byte-identical verifier-visible "
+                         "workspaces (opt-in; deterministic verifiers only; rows carry "
+                         "memo:true and the run reports fresh/memo counts)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
 
@@ -912,7 +991,7 @@ def main() -> int:
     r = run(goal, a.url.rstrip("/"), a.iterations, a.wall_s, a.resume, a.hold_file,
             a.engine_log, a.max_tokens, ws, quiet=a.quiet, branches=a.branches,
             yield_poll_s=a.yield_poll_s or None, grade_parallel=a.grade_parallel,
-            pipeline=a.pipeline)
+            pipeline=a.pipeline, score_cache=a.score_cache)
     return 0 if r["reason"] == "verifier passed" else 1
 
 
